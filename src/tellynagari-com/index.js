@@ -17,6 +17,7 @@
 import { chainProvider } from "../lib/chain.js";
 import { links, dedupe } from "../lib/html.js";
 import { episodePostCandidates, slugTimestamp } from "../lib/episodes.js";
+import { episodeDateSlug } from "../lib/tmdb.js";
 
 var ARTICLEWEB = "https://articleweb.xyz/vid/";
 var GATE_MAP = { girmeet: "gdrive", kratike: "vkspeed" };
@@ -34,6 +35,20 @@ var provider = chainProvider({
   hostRe: SITE_HOST_RE,
   nonPostRe: NON_POST_RE,
   mediaTypes: ["tv"],
+
+  // Fresh episode posts have predictable URLs with abbreviated month names
+  // (/2026/{show}-6th-dec-2026/). Trying them first avoids four serialized
+  // search-page fetches in the app before reaching the player chain.
+  postUrls: function (request, slugs) {
+    var dateSlug = episodeDateSlug(request.airDate);
+    if (!dateSlug || slugs.length === 0) return [];
+    var m = dateSlug.match(/^(\d+\w{2})-([a-z]+)-(\d{4})$/);
+    if (!m) return [];
+    var shortDate = m[1] + "-" + m[2].slice(0, 3) + "-" + m[3];
+    return dedupe([shortDate, dateSlug]).map(function (datePart) {
+      return "https://tellynagari.com/" + m[3] + "/" + slugs[0] + "-" + datePart + "/";
+    });
+  },
 
   // tellyduniya gate URL -> articleweb player page(s). Known gates map
   // directly; unknown gates probe both known paths.

@@ -297,35 +297,14 @@ function resolveFlowPlayer(playerUrl, refererUrl, options) {
 
 // --- tvarticles page resolution ---
 
-function resolveTvarticlesPage(tvarticlesUrl, options) {
-  options = options || {};
-  var fetchImpl = resolveFetch(options);
-  return fetchText(fetchImpl, tvarticlesUrl, { headers: BROWSER_HEADERS })
-    .then(function (page) {
-      if (!page) {
-        return null;
-      }
-      var iframeUrl = findPlayerIframe(page);
-      if (!iframeUrl) {
-        return null;
-      }
-      if (VKPRIME_RE.test(iframeUrl) || VKSPEED_RE.test(iframeUrl)) {
-        return resolveVkPlayerAdapter(iframeUrl, tvarticlesUrl, { fetchImpl: fetchImpl });
-      }
-      if (FLOW_RE.test(iframeUrl)) {
-        return resolveFlowPlayer(iframeUrl, tvarticlesUrl, { fetchImpl: fetchImpl });
-      }
-      return null;
-    })
-    .catch(function (e) {
-      console.log(
-        "[Desi-Serials.to] tvarticles resolution failed for " +
-          tvarticlesUrl +
-          ": " +
-          (e && e.message),
-      );
-      return null;
-    });
+function resolveTvarticlesIframe(iframeUrl, tvarticlesUrl, fetchImpl) {
+  if (VKPRIME_RE.test(iframeUrl) || VKSPEED_RE.test(iframeUrl)) {
+    return resolveVkPlayerAdapter(iframeUrl, tvarticlesUrl, { fetchImpl: fetchImpl });
+  }
+  if (FLOW_RE.test(iframeUrl)) {
+    return resolveFlowPlayer(iframeUrl, tvarticlesUrl, { fetchImpl: fetchImpl });
+  }
+  return Promise.resolve(null);
 }
 
 function resolveFromEpisodeUrls(fetchImpl, episodeUrls, request) {
@@ -352,38 +331,96 @@ function resolveFromEpisodeUrls(fetchImpl, episodeUrls, request) {
     }
     return Promise.all(
       allTvarticlesUrls.map(function (url) {
-        return resolveTvarticlesPage(url, { fetchImpl: fetchImpl });
+        return fetchText(fetchImpl, url, { headers: BROWSER_HEADERS }).catch(function (e) {
+          console.log(
+            "[Desi-Serials.to] tvarticles fetch failed for " + url + ": " + (e && e.message),
+          );
+          return null;
+        });
       }),
-    ).then(function (resolved) {
-      return dedupeStreams(resolved);
+    ).then(function (pages) {
+      var preferredJobs = [];
+      var flowCandidates = [];
+      pages.forEach(function (page, index) {
+        if (!page) return;
+        var iframeUrl = findPlayerIframe(page);
+        if (!iframeUrl) return;
+        if (FLOW_RE.test(iframeUrl)) {
+          flowCandidates.push({ iframeUrl: iframeUrl, pageUrl: allTvarticlesUrls[index] });
+        } else {
+          preferredJobs.push(
+            resolveTvarticlesIframe(iframeUrl, allTvarticlesUrls[index], fetchImpl)
+              .catch(function () { return null; }),
+          );
+        }
+      });
+      return Promise.all(preferredJobs).then(function (resolved) {
+        var streams = dedupeStreams(resolved);
+        if (streams.length > 0 || flowCandidates.length === 0) {
+          return streams;
+        }
+        // Flow is a fallback mirror here. Only spend serialized in-app fetches
+        // on it when no vk/mp4 copy resolved.
+        return Promise.all(
+          flowCandidates.map(function (candidate) {
+            return resolveTvarticlesIframe(candidate.iframeUrl, candidate.pageUrl, fetchImpl)
+              .catch(function () { return null; });
+          }),
+        ).then(function (flowResolved) {
+          return dedupeStreams(streams.concat(flowResolved));
+        });
+      });
     });
   });
 }
 
 // --- Main resolver ---
 
+function resolveSearchThenArchive(fetchImpl, searchUrls, archiveUrls, request) {
+  if (searchUrls.length === 0) {
+    return processArchive(fetchImpl, archiveUrls, request, 0);
+  }
+  return fetchFirstResult(fetchImpl, searchUrls, { headers: BROWSER_HEADERS }, function (page) {
+    var episodeUrls = episodePageCandidates(page, request);
+    return episodeUrls.length > 0 ? episodeUrls : null;
+  }).then(function (episodeUrls) {
+    if (episodeUrls) {
+      return resolveFromEpisodeUrls(fetchImpl, episodeUrls, request);
+    }
+    return processArchive(fetchImpl, archiveUrls, request, 0);
+  });
+}
+
+function isRecentEpisode(request) {
+  if (!request.airDate) return true;
+  var airTs = Date.parse(request.airDate + "T00:00:00Z");
+  if (isNaN(airTs)) return false;
+  var now = Date.now();
+  return airTs <= now + 2 * 24 * 60 * 60 * 1000 &&
+    now - airTs <= 21 * 24 * 60 * 60 * 1000;
+}
+
 function resolveDesiSerials(request, options) {
   options = options || {};
   var fetchImpl = resolveFetch(options);
   var archiveUrls = buildCandidateUrls(request).desiSerials;
   var searchUrls = buildSearchUrls(request);
+  var searchFirst = function () {
+    return resolveSearchThenArchive(fetchImpl, searchUrls, archiveUrls, request);
+  };
 
-  // Phase 1: Try the site search first — it's fast (1 request per slug variant)
-  // and returns direct episode page links regardless of how deep the episode
-  // is in the archive pagination.
-  if (searchUrls.length > 0) {
-    return fetchFirstResult(fetchImpl, searchUrls, { headers: BROWSER_HEADERS }, function (page) {
-      var episodeUrls = episodePageCandidates(page, request);
-      return episodeUrls.length > 0 ? episodeUrls : null;
-    }).then(function (episodeUrls) {
-      if (episodeUrls) {
-        return resolveFromEpisodeUrls(fetchImpl, episodeUrls, request);
-      }
-      return processArchive(fetchImpl, archiveUrls, request, 0);
+  // Current episodes sit on the first show-archive page. In the app every
+  // fetch is serialized, and this site's ?s= endpoint currently returns 404,
+  // so search-first burns several seconds before the working archive crawl.
+  // Try the archive first for fresh episodes; keep search-first for deep
+  // catalog lookups where pagination is less reliable.
+  if (isRecentEpisode(request)) {
+    return processArchive(fetchImpl, archiveUrls, request, 0).then(function (streams) {
+      return streams.length > 0 ? streams : searchFirst();
     });
   }
 
-  return processArchive(fetchImpl, archiveUrls, request, 0);
+  return searchFirst();
 }
 
 function processArchive(fetchImpl, archiveUrls, request, index) {

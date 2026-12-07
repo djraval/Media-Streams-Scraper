@@ -949,30 +949,14 @@ function resolveFlowPlayer(playerUrl, refererUrl, options) {
     });
   });
 }
-function resolveTvarticlesPage(tvarticlesUrl, options) {
-  options = options || {};
-  var fetchImpl = resolveFetch(options);
-  return fetchText(fetchImpl, tvarticlesUrl, { headers: BROWSER_HEADERS }).then(function(page) {
-    if (!page) {
-      return null;
-    }
-    var iframeUrl = findPlayerIframe(page);
-    if (!iframeUrl) {
-      return null;
-    }
-    if (VKPRIME_RE.test(iframeUrl) || VKSPEED_RE.test(iframeUrl)) {
-      return resolveVkPlayerAdapter(iframeUrl, tvarticlesUrl, { fetchImpl });
-    }
-    if (FLOW_RE.test(iframeUrl)) {
-      return resolveFlowPlayer(iframeUrl, tvarticlesUrl, { fetchImpl });
-    }
-    return null;
-  }).catch(function(e) {
-    console.log(
-      "[Desi-Serials.to] tvarticles resolution failed for " + tvarticlesUrl + ": " + (e && e.message)
-    );
-    return null;
-  });
+function resolveTvarticlesIframe(iframeUrl, tvarticlesUrl, fetchImpl) {
+  if (VKPRIME_RE.test(iframeUrl) || VKSPEED_RE.test(iframeUrl)) {
+    return resolveVkPlayerAdapter(iframeUrl, tvarticlesUrl, { fetchImpl });
+  }
+  if (FLOW_RE.test(iframeUrl)) {
+    return resolveFlowPlayer(iframeUrl, tvarticlesUrl, { fetchImpl });
+  }
+  return Promise.resolve(null);
 }
 function resolveFromEpisodeUrls(fetchImpl, episodeUrls, request) {
   if (episodeUrls.length === 0) {
@@ -998,30 +982,87 @@ function resolveFromEpisodeUrls(fetchImpl, episodeUrls, request) {
     }
     return Promise.all(
       allTvarticlesUrls.map(function(url) {
-        return resolveTvarticlesPage(url, { fetchImpl });
+        return fetchText(fetchImpl, url, { headers: BROWSER_HEADERS }).catch(function(e) {
+          console.log(
+            "[Desi-Serials.to] tvarticles fetch failed for " + url + ": " + (e && e.message)
+          );
+          return null;
+        });
       })
-    ).then(function(resolved) {
-      return dedupeStreams(resolved);
+    ).then(function(pages) {
+      var preferredJobs = [];
+      var flowCandidates = [];
+      pages.forEach(function(page, index) {
+        if (!page)
+          return;
+        var iframeUrl = findPlayerIframe(page);
+        if (!iframeUrl)
+          return;
+        if (FLOW_RE.test(iframeUrl)) {
+          flowCandidates.push({ iframeUrl, pageUrl: allTvarticlesUrls[index] });
+        } else {
+          preferredJobs.push(
+            resolveTvarticlesIframe(iframeUrl, allTvarticlesUrls[index], fetchImpl).catch(function() {
+              return null;
+            })
+          );
+        }
+      });
+      return Promise.all(preferredJobs).then(function(resolved) {
+        var streams = dedupeStreams(resolved);
+        if (streams.length > 0 || flowCandidates.length === 0) {
+          return streams;
+        }
+        return Promise.all(
+          flowCandidates.map(function(candidate) {
+            return resolveTvarticlesIframe(candidate.iframeUrl, candidate.pageUrl, fetchImpl).catch(function() {
+              return null;
+            });
+          })
+        ).then(function(flowResolved) {
+          return dedupeStreams(streams.concat(flowResolved));
+        });
+      });
     });
   });
+}
+function resolveSearchThenArchive(fetchImpl, searchUrls, archiveUrls, request) {
+  if (searchUrls.length === 0) {
+    return processArchive(fetchImpl, archiveUrls, request, 0);
+  }
+  return fetchFirstResult(fetchImpl, searchUrls, { headers: BROWSER_HEADERS }, function(page) {
+    var episodeUrls = episodePageCandidates(page, request);
+    return episodeUrls.length > 0 ? episodeUrls : null;
+  }).then(function(episodeUrls) {
+    if (episodeUrls) {
+      return resolveFromEpisodeUrls(fetchImpl, episodeUrls, request);
+    }
+    return processArchive(fetchImpl, archiveUrls, request, 0);
+  });
+}
+function isRecentEpisode(request) {
+  if (!request.airDate)
+    return true;
+  var airTs = Date.parse(request.airDate + "T00:00:00Z");
+  if (isNaN(airTs))
+    return false;
+  var now = Date.now();
+  return airTs <= now + 2 * 24 * 60 * 60 * 1e3 && now - airTs <= 21 * 24 * 60 * 60 * 1e3;
 }
 function resolveDesiSerials(request, options) {
   options = options || {};
   var fetchImpl = resolveFetch(options);
   var archiveUrls = buildCandidateUrls(request).desiSerials;
   var searchUrls = buildSearchUrls(request);
-  if (searchUrls.length > 0) {
-    return fetchFirstResult(fetchImpl, searchUrls, { headers: BROWSER_HEADERS }, function(page) {
-      var episodeUrls = episodePageCandidates(page, request);
-      return episodeUrls.length > 0 ? episodeUrls : null;
-    }).then(function(episodeUrls) {
-      if (episodeUrls) {
-        return resolveFromEpisodeUrls(fetchImpl, episodeUrls, request);
-      }
-      return processArchive(fetchImpl, archiveUrls, request, 0);
+  var searchFirst = function() {
+    return resolveSearchThenArchive(fetchImpl, searchUrls, archiveUrls, request);
+  };
+  if (isRecentEpisode(request)) {
+    return processArchive(fetchImpl, archiveUrls, request, 0).then(function(streams) {
+      return streams.length > 0 ? streams : searchFirst();
     });
   }
-  return processArchive(fetchImpl, archiveUrls, request, 0);
+  return searchFirst();
 }
 function processArchive(fetchImpl, archiveUrls, request, index) {
   if (index >= archiveUrls.length) {

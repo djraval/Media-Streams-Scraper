@@ -9,6 +9,7 @@
 
 import { chainProvider } from "../lib/chain.js";
 import { dedupe } from "../lib/html.js";
+import { episodeDateSlug } from "../lib/tmdb.js";
 
 var provider = chainProvider({
   name: "DesiRulezTV.net",
@@ -17,6 +18,19 @@ var provider = chainProvider({
   hostRe: /^https:\/\/(?:www\.)?desiruleztv\.net\//i,
   nonPostRe: /\/category\//i,
   mediaTypes: ["tv"],
+
+  // Episode post URLs are predictable from slug + air date. The site drops
+  // trailing title years ("sa-re-ga-ma-pa-2026" → "sa-re-ga-ma-pa"), so try
+  // that form first and avoid the slow search/archive crawl for fresh episodes.
+  postUrls: function (request, slugs) {
+    var dateSlug = episodeDateSlug(request.airDate);
+    if (!dateSlug || slugs.length === 0) return [];
+    var base = slugs[0];
+    var stripped = base.replace(/-\d{4}$/, "");
+    return dedupe([stripped, base]).map(function (slug) {
+      return "https://desiruleztv.net/" + slug + "-" + dateSlug + "-watch-video-episode-online/";
+    });
+  },
 
   // Each show has /category/{slug}/ plus paginated archives — used when
   // search yields no episode post.
