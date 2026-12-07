@@ -1195,10 +1195,33 @@ function resolvePost(fetchImpl, postUrl, cfg) {
     if (!post)
       return [];
     var found = partitionUrls(post, postUrl, cfg);
+    var backendJobsByKey = {};
+    var flowByKey = {};
+    var flowCandidates = [];
+    var resolveBackendShared = function(url, referer, label) {
+      var key = candidateKey(url);
+      if (!backendJobsByKey[key]) {
+        backendJobsByKey[key] = resolveBackend(url, referer, fetchImpl, { label }).catch(function() {
+          return null;
+        });
+      }
+      return backendJobsByKey[key];
+    };
+    var deferFlow = function(url, referer, label) {
+      var key = candidateKey(url);
+      if (!flowByKey[key]) {
+        flowByKey[key] = true;
+        flowCandidates.push({ url, referer, label });
+      }
+      return Promise.resolve(null);
+    };
+    var resolvePreferred = function(url, referer, label) {
+      if (FLOW_RE.test(url))
+        return deferFlow(url, referer, label);
+      return resolveBackendShared(url, referer, label);
+    };
     var backendJobs = found.backends.map(function(b) {
-      return resolveBackend(b.url, postUrl, fetchImpl, { label: b.label }).catch(function() {
-        return null;
-      });
+      return resolvePreferred(b.url, postUrl, b.label);
     });
     var hopJobs = found.hops.slice(0, maxHops).map(function(hop) {
       return fetchImpl(hop.url, {
@@ -1212,11 +1235,7 @@ function resolvePost(fetchImpl, postUrl, cfg) {
         var hopTag = cfg.hopTag ? cfg.hopTag(hop.url) : hop.label || "";
         return Promise.all(
           inner.backends.map(function(b) {
-            return resolveBackend(b.url, hop.url, fetchImpl, {
-              label: b.label || hopTag
-            }).catch(function() {
-              return null;
-            });
+            return resolvePreferred(b.url, hop.url, b.label || hopTag);
           })
         );
       }).catch(function() {
@@ -1235,7 +1254,20 @@ function resolvePost(fetchImpl, postUrl, cfg) {
             streams.push(s);
         });
       });
-      return dedupeStreams(streams);
+      if (streams.length > 0 || flowCandidates.length === 0) {
+        return dedupeStreams(streams);
+      }
+      return Promise.all(
+        flowCandidates.map(function(candidate) {
+          return resolveBackendShared(candidate.url, candidate.referer, candidate.label);
+        })
+      ).then(function(flowStreams) {
+        flowStreams.forEach(function(s) {
+          if (s)
+            streams.push(s);
+        });
+        return dedupeStreams(streams);
+      });
     });
   }).catch(function() {
     return [];
@@ -1385,7 +1417,17 @@ var provider = chainProvider({
   searchPath: "/?s=",
   hostRe: /^https:\/\/(?:www\.)?yodesi\.net\//i,
   nonPostRe: /\/(category|tag|author|page|wp-|feed|xmlrpc|comments)\b|\/20\d{2}(?:\/\d{2})?\/?$|\/(about|contact|dmca|privacy|terms|alt-balaji|amazon)\/?$/i,
-  mediaTypes: ["tv"]
+  mediaTypes: ["tv"],
+  // Post URLs are predictable from slug + air date; direct construction avoids
+  // the serialized search hop in-app for current episodes.
+  postUrls: function(request, slugs) {
+    var dateSlug = episodeDateSlug(request.airDate);
+    if (!dateSlug || slugs.length === 0)
+      return [];
+    return [
+      "https://www.yodesi.net/" + slugs[0] + "-" + dateSlug + "-watch-online/"
+    ];
+  }
 });
 function getStreams(tmdbId, mediaType, season, episode) {
   return provider.getStreams(tmdbId, mediaType, season, episode);

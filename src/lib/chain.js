@@ -320,10 +320,45 @@ export function resolvePost(fetchImpl, postUrl, cfg) {
     .then(function (post) {
       if (!post) return [];
       var found = partitionUrls(post, postUrl, cfg);
+      var backendJobsByKey = {};
+      var flowByKey = {};
+      var flowCandidates = [];
+
+      // Several sites expose the same backend through multiple player skins or
+      // hop pages (tvcine's four player.php ids all wrap one flowId). In-app
+      // fetches are serialized, so resolving each skin independently can turn
+      // one dead/slow backend into several 10-second waits. Share the first
+      // resolution by canonical backend id; the first page carrying it is a
+      // valid Referer for that backend.
+      var resolveBackendShared = function (url, referer, label) {
+        var key = candidateKey(url);
+        if (!backendJobsByKey[key]) {
+          backendJobsByKey[key] = resolveBackend(url, referer, fetchImpl, { label: label })
+            .catch(function () { return null; });
+        }
+        return backendJobsByKey[key];
+      };
+
+      // Flow is a lower-quality mirror when a post also has vk/mp4/yandex
+      // backends, and flow.tvlogy can take ~10s to fail. Defer it until the
+      // preferred backends finish; if any of them resolves, never spend serial
+      // in-app fetches on the redundant flow copy. If nothing else resolves,
+      // flow remains available as the fallback.
+      var deferFlow = function (url, referer, label) {
+        var key = candidateKey(url);
+        if (!flowByKey[key]) {
+          flowByKey[key] = true;
+          flowCandidates.push({ url: url, referer: referer, label: label });
+        }
+        return Promise.resolve(null);
+      };
+      var resolvePreferred = function (url, referer, label) {
+        if (FLOW_RE.test(url)) return deferFlow(url, referer, label);
+        return resolveBackendShared(url, referer, label);
+      };
 
       var backendJobs = found.backends.map(function (b) {
-        return resolveBackend(b.url, postUrl, fetchImpl, { label: b.label })
-          .catch(function () { return null; });
+        return resolvePreferred(b.url, postUrl, b.label);
       });
 
       var hopJobs = found.hops.slice(0, maxHops).map(function (hop) {
@@ -339,9 +374,7 @@ export function resolvePost(fetchImpl, postUrl, cfg) {
             var hopTag = cfg.hopTag ? cfg.hopTag(hop.url) : (hop.label || "");
             return Promise.all(
               inner.backends.map(function (b) {
-                return resolveBackend(b.url, hop.url, fetchImpl, {
-                  label: b.label || hopTag,
-                }).catch(function () { return null; });
+                return resolvePreferred(b.url, hop.url, b.label || hopTag);
               }),
             );
           })
@@ -354,7 +387,17 @@ export function resolvePost(fetchImpl, postUrl, cfg) {
         groups[1].forEach(function (set) {
           (set || []).forEach(function (s) { if (s) streams.push(s); });
         });
-        return dedupeStreams(streams);
+        if (streams.length > 0 || flowCandidates.length === 0) {
+          return dedupeStreams(streams);
+        }
+        return Promise.all(
+          flowCandidates.map(function (candidate) {
+            return resolveBackendShared(candidate.url, candidate.referer, candidate.label);
+          }),
+        ).then(function (flowStreams) {
+          flowStreams.forEach(function (s) { if (s) streams.push(s); });
+          return dedupeStreams(streams);
+        });
       });
     })
     .catch(function () { return []; });

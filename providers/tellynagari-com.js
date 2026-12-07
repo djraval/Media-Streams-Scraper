@@ -1195,10 +1195,33 @@ function resolvePost(fetchImpl, postUrl, cfg) {
     if (!post)
       return [];
     var found = partitionUrls(post, postUrl, cfg);
+    var backendJobsByKey = {};
+    var flowByKey = {};
+    var flowCandidates = [];
+    var resolveBackendShared = function(url, referer, label) {
+      var key = candidateKey(url);
+      if (!backendJobsByKey[key]) {
+        backendJobsByKey[key] = resolveBackend(url, referer, fetchImpl, { label }).catch(function() {
+          return null;
+        });
+      }
+      return backendJobsByKey[key];
+    };
+    var deferFlow = function(url, referer, label) {
+      var key = candidateKey(url);
+      if (!flowByKey[key]) {
+        flowByKey[key] = true;
+        flowCandidates.push({ url, referer, label });
+      }
+      return Promise.resolve(null);
+    };
+    var resolvePreferred = function(url, referer, label) {
+      if (FLOW_RE.test(url))
+        return deferFlow(url, referer, label);
+      return resolveBackendShared(url, referer, label);
+    };
     var backendJobs = found.backends.map(function(b) {
-      return resolveBackend(b.url, postUrl, fetchImpl, { label: b.label }).catch(function() {
-        return null;
-      });
+      return resolvePreferred(b.url, postUrl, b.label);
     });
     var hopJobs = found.hops.slice(0, maxHops).map(function(hop) {
       return fetchImpl(hop.url, {
@@ -1212,11 +1235,7 @@ function resolvePost(fetchImpl, postUrl, cfg) {
         var hopTag = cfg.hopTag ? cfg.hopTag(hop.url) : hop.label || "";
         return Promise.all(
           inner.backends.map(function(b) {
-            return resolveBackend(b.url, hop.url, fetchImpl, {
-              label: b.label || hopTag
-            }).catch(function() {
-              return null;
-            });
+            return resolvePreferred(b.url, hop.url, b.label || hopTag);
           })
         );
       }).catch(function() {
@@ -1235,7 +1254,20 @@ function resolvePost(fetchImpl, postUrl, cfg) {
             streams.push(s);
         });
       });
-      return dedupeStreams(streams);
+      if (streams.length > 0 || flowCandidates.length === 0) {
+        return dedupeStreams(streams);
+      }
+      return Promise.all(
+        flowCandidates.map(function(candidate) {
+          return resolveBackendShared(candidate.url, candidate.referer, candidate.label);
+        })
+      ).then(function(flowStreams) {
+        flowStreams.forEach(function(s) {
+          if (s)
+            streams.push(s);
+        });
+        return dedupeStreams(streams);
+      });
     });
   }).catch(function() {
     return [];
@@ -1393,6 +1425,21 @@ var provider = chainProvider({
   hostRe: SITE_HOST_RE,
   nonPostRe: NON_POST_RE,
   mediaTypes: ["tv"],
+  // Fresh episode posts have predictable URLs with abbreviated month names
+  // (/2026/{show}-6th-dec-2026/). Trying them first avoids four serialized
+  // search-page fetches in the app before reaching the player chain.
+  postUrls: function(request, slugs) {
+    var dateSlug = episodeDateSlug(request.airDate);
+    if (!dateSlug || slugs.length === 0)
+      return [];
+    var m = dateSlug.match(/^(\d+\w{2})-([a-z]+)-(\d{4})$/);
+    if (!m)
+      return [];
+    var shortDate = m[1] + "-" + m[2].slice(0, 3) + "-" + m[3];
+    return dedupe([shortDate, dateSlug]).map(function(datePart) {
+      return "https://tellynagari.com/" + m[3] + "/" + slugs[0] + "-" + datePart + "/";
+    });
+  },
   // tellyduniya gate URL -> articleweb player page(s). Known gates map
   // directly; unknown gates probe both known paths.
   transforms: [

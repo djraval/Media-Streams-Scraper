@@ -1195,10 +1195,33 @@ function resolvePost(fetchImpl, postUrl, cfg) {
     if (!post)
       return [];
     var found = partitionUrls(post, postUrl, cfg);
+    var backendJobsByKey = {};
+    var flowByKey = {};
+    var flowCandidates = [];
+    var resolveBackendShared = function(url, referer, label) {
+      var key = candidateKey(url);
+      if (!backendJobsByKey[key]) {
+        backendJobsByKey[key] = resolveBackend(url, referer, fetchImpl, { label }).catch(function() {
+          return null;
+        });
+      }
+      return backendJobsByKey[key];
+    };
+    var deferFlow = function(url, referer, label) {
+      var key = candidateKey(url);
+      if (!flowByKey[key]) {
+        flowByKey[key] = true;
+        flowCandidates.push({ url, referer, label });
+      }
+      return Promise.resolve(null);
+    };
+    var resolvePreferred = function(url, referer, label) {
+      if (FLOW_RE.test(url))
+        return deferFlow(url, referer, label);
+      return resolveBackendShared(url, referer, label);
+    };
     var backendJobs = found.backends.map(function(b) {
-      return resolveBackend(b.url, postUrl, fetchImpl, { label: b.label }).catch(function() {
-        return null;
-      });
+      return resolvePreferred(b.url, postUrl, b.label);
     });
     var hopJobs = found.hops.slice(0, maxHops).map(function(hop) {
       return fetchImpl(hop.url, {
@@ -1212,11 +1235,7 @@ function resolvePost(fetchImpl, postUrl, cfg) {
         var hopTag = cfg.hopTag ? cfg.hopTag(hop.url) : hop.label || "";
         return Promise.all(
           inner.backends.map(function(b) {
-            return resolveBackend(b.url, hop.url, fetchImpl, {
-              label: b.label || hopTag
-            }).catch(function() {
-              return null;
-            });
+            return resolvePreferred(b.url, hop.url, b.label || hopTag);
           })
         );
       }).catch(function() {
@@ -1235,7 +1254,20 @@ function resolvePost(fetchImpl, postUrl, cfg) {
             streams.push(s);
         });
       });
-      return dedupeStreams(streams);
+      if (streams.length > 0 || flowCandidates.length === 0) {
+        return dedupeStreams(streams);
+      }
+      return Promise.all(
+        flowCandidates.map(function(candidate) {
+          return resolveBackendShared(candidate.url, candidate.referer, candidate.label);
+        })
+      ).then(function(flowStreams) {
+        flowStreams.forEach(function(s) {
+          if (s)
+            streams.push(s);
+        });
+        return dedupeStreams(streams);
+      });
     });
   }).catch(function() {
     return [];
@@ -1386,6 +1418,19 @@ var provider = chainProvider({
   hostRe: /^https:\/\/(?:www\.)?desiruleztv\.net\//i,
   nonPostRe: /\/category\//i,
   mediaTypes: ["tv"],
+  // Episode post URLs are predictable from slug + air date. The site drops
+  // trailing title years ("sa-re-ga-ma-pa-2026" → "sa-re-ga-ma-pa"), so try
+  // that form first and avoid the slow search/archive crawl for fresh episodes.
+  postUrls: function(request, slugs) {
+    var dateSlug = episodeDateSlug(request.airDate);
+    if (!dateSlug || slugs.length === 0)
+      return [];
+    var base = slugs[0];
+    var stripped = base.replace(/-\d{4}$/, "");
+    return dedupe([stripped, base]).map(function(slug) {
+      return "https://desiruleztv.net/" + slug + "-" + dateSlug + "-watch-video-episode-online/";
+    });
+  },
   // Each show has /category/{slug}/ plus paginated archives — used when
   // search yields no episode post.
   listingUrls: function(_request, slugs) {

@@ -15,6 +15,7 @@
 // All extraction/resolution logic lives in src/lib/chain.js — config only.
 
 import { chainProvider } from "../lib/chain.js";
+import { episodeDateSlug } from "../lib/tmdb.js";
 
 var provider = chainProvider({
   name: "YoDesi",
@@ -23,6 +24,16 @@ var provider = chainProvider({
   hostRe: /^https:\/\/(?:www\.)?yodesi\.net\//i,
   nonPostRe: /\/(category|tag|author|page|wp-|feed|xmlrpc|comments)\b|\/20\d{2}(?:\/\d{2})?\/?$|\/(about|contact|dmca|privacy|terms|alt-balaji|amazon)\/?$/i,
   mediaTypes: ["tv"],
+
+  // Post URLs are predictable from slug + air date; direct construction avoids
+  // the serialized search hop in-app for current episodes.
+  postUrls: function (request, slugs) {
+    var dateSlug = episodeDateSlug(request.airDate);
+    if (!dateSlug || slugs.length === 0) return [];
+    return [
+      "https://www.yodesi.net/" + slugs[0] + "-" + dateSlug + "-watch-online/",
+    ];
+  },
 });
 
 export function getStreams(tmdbId, mediaType, season, episode) {
